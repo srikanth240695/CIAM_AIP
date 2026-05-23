@@ -1,0 +1,133 @@
+# This workflow will build a Java project with Gradle
+# For more information see: https://help.github.com/actions/language-and-framework-guides/building-and-testing-java-with-gradle
+
+name: CI pipeline
+
+on:
+  push:
+    tags:
+      - v**
+  pull_request:
+    paths:
+      - "src/**"
+      - "build.gradle"
+
+jobs:
+  build:
+    name: Build, Unit Test, SonarQube Scan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Git Repo
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.ref }}
+
+      - name: Cache Gradle
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.gradle
+          key: ${{ runner.os }}-gradle-cache-${{ hashFiles('**/*.gradle*') }}
+
+      - name: Set up JDK 1.21
+        uses: actions/setup-java@v4
+        with:
+          distribution: corretto
+          java-version: 21
+
+      # https://github.com/axel-op/googlejavaformat-action
+      - name: Linting
+        uses: axel-op/googlejavaformat-action@v3
+        with:
+          args: "--dry-run"
+          skip-commit: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Build with Gradle
+        env:
+          TR1_USERNAME: ${{ secrets.TR1_USERNAME }}
+          TR1_IDENTITY_TOKEN: ${{ secrets.TR1_IDENTITY_TOKEN }}
+        shell: sh
+        run: ./gradlew assemble
+
+      - name: Run Unit Tests
+        env:
+          TR1_USERNAME: ${{ secrets.TR1_USERNAME }}
+          TR1_IDENTITY_TOKEN: ${{ secrets.TR1_IDENTITY_TOKEN }}
+        shell: sh
+        continue-on-error: true
+        run: ./gradlew test
+
+      # Find code coverage reports for developer review and badge rendering
+      - name: Get Code Coverage File Path
+        shell: sh
+        run: |
+          echo CODE_COV_RESULTS_ARTIFACT=$(find . -iname "*jacocoTestReport.xml*") >> $GITHUB_ENV
+
+      # Find unit test results file and rename it
+      - name: Get Unit Test Results File Path and Rename
+        shell: sh
+        id: unit_test_file_name
+        run: |
+          mkdir unit-test-results
+          mv $(find . -iname "*TEST-*.xml*") unit-test-results
+          echo UNIT_TEST_RESULTS_XML=unit-test-results/*.xml >> $GITHUB_ENV
+          echo "UNIT_TEST_RESULTS_XML=${UNIT_TEST_RESULTS_XML}" >> $GITHUB_OUTPUT
+
+      # Create unit test results-report for easy developer review within GitHub ecosystem
+      - name: Create Unit Test Results Report
+        id: unit_test_report
+        uses: dorny/test-reporter@v1.8.0
+        if: success() || failure()
+        with:
+          name: Unit Test Results
+          path: ${{ env.UNIT_TEST_RESULTS_XML }}
+          reporter: java-junit
+          only-summary: 'false'
+          fail-on-error: 'true'   #Set True to enable Quality Gate
+
+      # Upload unit test results path for developer review and badge rendering
+      - name: Upload Unit Test Results Artifact for Badges
+        uses: actions/upload-artifact@v4
+        with:
+          name: unit-test-results
+          path: ${{ env.UNIT_TEST_RESULTS_XML }}
+
+      # Generates coverage-report.md and publishes as checkrun
+      - name: JaCoCo Code Coverage Report
+        id: jacoco_reporter
+        uses: PavanMudigonda/jacoco-reporter@v5.0
+        with:
+          coverage_results_path: ${{ env.CODE_COV_RESULTS_ARTIFACT }}
+          coverage_report_name: coverage
+          coverage_report_title: Java Code Coverage
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          skip_check_run: false
+          minimum_coverage: ${{ env.CODE_COV_THRESHOLD }}
+          fail_below_threshold: true #Set True to enable Quality Gate
+          publish_only_summary: false
+
+      - name: Cache SonarQube packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.sonar/cache
+          key: ${{ runner.os }}-sonar
+          restore-keys: ${{ runner.os }}-sonar
+
+      - name: SonarQube Scan
+        continue-on-error: true
+        env:
+          SONAR_TOKEN: ${{ secrets.SONARQUBE_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONARQUBE_HOST }}
+        run: ./gradlew sonar --info
+
+      - name: Get path to Java Artifact
+        shell: sh
+        run: echo JAVA_ARTIFACT=$(find build/libs/*.jar -type f) >> $GITHUB_ENV
